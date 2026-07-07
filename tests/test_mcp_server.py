@@ -8,6 +8,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from mcp_server import (  # noqa: E402
     detect_injection,
+    DOCKER_SECURITY_FLAGS,
+    append_audit,
     execute_in_docker,
     redact_pii,
     sanitize_prompt,
@@ -47,6 +49,25 @@ def test_redact_pii_counts_multiple():
     assert out["counts"]["phone"] == 2
 
 
+def test_redact_pii_vn_phone_regex_redacts_valid_edge_prefixes():
+    out = redact_pii("Call 0312345678 or +84987654321.")
+    assert out["redacted"].count("[REDACTED_PHONE]") == 2
+    assert out["counts"]["phone"] == 2
+
+
+def test_redact_pii_vn_phone_regex_rejects_invalid_prefix():
+    out = redact_pii("Invalid VN phone 0412345678 should remain.")
+    assert out["redacted"] == "Invalid VN phone 0412345678 should remain."
+    assert out["counts"]["phone"] == 0
+
+
+def test_redact_pii_redacts_international_phone_number():
+    out = redact_pii("Call me at +1 415 555 2671 tomorrow.")
+    assert "[REDACTED_PHONE]" in out["redacted"]
+    assert "+1 415 555 2671" not in out["redacted"]
+    assert out["counts"]["phone"] == 1
+
+
 def test_redact_pii_passthrough():
     out = redact_pii("Just a normal sentence without secrets.")
     assert out["redacted"] == "Just a normal sentence without secrets."
@@ -66,6 +87,29 @@ def test_sanitize_prompt_blocked_path():
     assert r["status"] == "BLOCKED"
     assert "message" in r
 
+
+
+
+def test_append_audit_redacts_sensitive_reason(tmp_path, monkeypatch):
+    log_path = tmp_path / "audit.jsonl"
+    monkeypatch.setattr("mcp_server.AUDIT_LOG_PATH", log_path)
+
+    append_audit("unit", "SUCCESS", "email test@example.com token API_KEY=AIzaSyabcdefghijklmnopqrstuvwxyz")
+
+    record = json.loads(log_path.read_text(encoding="utf-8"))
+    assert "test@example.com" not in record["reason"]
+    assert "AIzaSyabcdefghijklmnopqrstuvwxyz" not in record["reason"]
+    assert "[REDACTED_EMAIL]" in record["reason"]
+    assert "[REDACTED_SECRET]" in record["reason"]
+
+
+def test_docker_security_flags_are_enabled():
+    assert "--network=none" not in DOCKER_SECURITY_FLAGS
+    assert "--read-only" in DOCKER_SECURITY_FLAGS
+    assert "--cap-drop=ALL" in DOCKER_SECURITY_FLAGS
+    assert "--security-opt=no-new-privileges" in DOCKER_SECURITY_FLAGS
+    assert any(flag.startswith("--memory=") for flag in DOCKER_SECURITY_FLAGS)
+    assert any(flag.startswith("--pids-limit=") for flag in DOCKER_SECURITY_FLAGS)
 
 # --- execute_in_docker ---------------------------------------------------
 
@@ -87,6 +131,41 @@ def test_execute_docker_blocks_dangerous_pattern():
 
 def test_execute_docker_rejects_empty():
     r = json.loads(execute_in_docker(""))
+    assert r["status"] == "BLOCKED"
+
+
+def test_execute_docker_blocks_python_dash_c():
+    r = json.loads(execute_in_docker("python -c 'print(123)'"))
+    assert r["status"] == "BLOCKED"
+
+
+def test_execute_docker_blocks_python_dash_c_attached_code():
+    r = json.loads(execute_in_docker("python -cprint(123)"))
+    assert r["status"] == "BLOCKED"
+
+
+def test_execute_docker_blocks_python_dash_m():
+    r = json.loads(execute_in_docker("python -m http.server"))
+    assert r["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("command", [
+    "echo safe && echo unsafe",
+    "echo safe; echo unsafe",
+    "echo safe | python",
+])
+def test_execute_docker_blocks_shell_chaining(command):
+    r = json.loads(execute_in_docker(command))
+    assert r["status"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("command", [
+    "echo safe > /tmp/out",
+    "echo safe >> /tmp/out",
+    "python < /etc/passwd",
+])
+def test_execute_docker_blocks_redirects(command):
+    r = json.loads(execute_in_docker(command))
     assert r["status"] == "BLOCKED"
 
 

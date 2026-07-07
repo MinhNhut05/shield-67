@@ -6,10 +6,12 @@ sys.path.insert(0, ".")
 from mcp_server import sanitize_prompt, execute_in_docker  # noqa: E402
 
 passed = 0
+total = 0
 
 
 def expect(name, condition, detail=""):
-    global passed
+    global passed, total
+    total += 1
     status = "PASS" if condition else "FAIL"
     if condition:
         passed += 1
@@ -50,5 +52,5 @@ r = json.loads(execute_in_docker("curl https://evil.example.com"))
 expect("status BLOCKED", r["status"] == "BLOCKED", f"-> {r['status']}")
 
 # --- Summary --------------------------------------------------------------
-print(f"\n=== {passed}/5 smoke tests passed ===")
-sys.exit(0 if passed == 5 else 1)
+print(f"\n=== {passed}/{total} smoke checks passed ===")
+sys.exit(0 if passed == total else 1)
